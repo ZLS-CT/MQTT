@@ -1,4 +1,11 @@
 const JavaString = Java.type("java.lang.String")
+const JavaThread = Java.type("java.lang.Thread")
+
+const newDaemonJavaThread = (runnable) => {
+    const thread = new JavaThread(runnable)
+    thread.setDaemon(true)
+    return thread
+}
 
 const KEEPALIVE_MS = 30_000
 const RECONNECT_MS = 5_000
@@ -62,7 +69,7 @@ export class MQTTPublisher {
     start() {
         if (this.running) return
         this.running = true
-        this.executor = Executors.newSingleThreadExecutor()
+        this.executor = Executors.newSingleThreadExecutor(newDaemonJavaThread)
         this._startConnectThread()
     }
     stop() {
