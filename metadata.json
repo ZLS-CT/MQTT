@@ -2,6 +2,6 @@
     "name": "MQTT",
     "description": "Interface for a MQTT client/server.",
     "author": "Zephy (Nvidia2080Ti)",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "entry": "index.js"
 }
