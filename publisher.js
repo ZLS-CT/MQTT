@@ -102,7 +102,7 @@ export class MQTTPublisher {
     }
 
     _toBytes(data) {
-        const str = typeof data === "string" ? data : JSON.stringify(data)
+        const str = typeof data == "string" ? data : JSON.stringify(data)
         return new JavaString(str).getBytes("UTF-8")
     }
     _buildSSLSocketFactory() {
@@ -194,12 +194,12 @@ export class MQTTPublisher {
     _readLoop() {
         try {
             while (this.running && this.connected) {
-                const packetType = this.inStream.readByte() & 0xF0
-                const remaining = this._readRemainingLength()
+                let packetType = this.inStream.readByte() & 0xF0
+                let remaining = this._readRemainingLength()
 
-                if (packetType === PKT_PUBACK) {
+                if (packetType == PKT_PUBACK) {
                     this._handlePuback(remaining)
-                } else if (packetType === PKT_PINGRESP) {
+                } else if (packetType == PKT_PINGRESP) {
                     this.pingOutstanding = false
                 } else {
                     this.inStream.skipBytes(remaining)
@@ -254,7 +254,9 @@ export class MQTTPublisher {
         do {
             let digit = len % 128
             len = Math.floor(len / 128)
-            if (len > 0) digit |= 0x80
+            if (len > 0) {
+                digit |= 0x80
+            }
             packet.write(digit)
         } while (len > 0)
 
@@ -313,10 +315,10 @@ export class MQTTPublisher {
         const b1 = this.inStream.readByte() & 0xFF
         const b2 = this.inStream.readByte() & 0xFF
         const b3 = this.inStream.readByte() & 0xFF
-        if ((b0 & 0xF0) !== PKT_CONNACK) {
+        if ((b0 & 0xF0) != PKT_CONNACK) {
             throw new Error(`Expected CONNACK (0x20), got: 0x${b0.toString(16)}`)
         }
-        if (b3 !== 0) {
+        if (b3 != 0) {
             throw new Error(`Broker refused: ${this._connackReason(b3)}`)
         }
     }
@@ -341,7 +343,7 @@ export class MQTTPublisher {
             digit = this.inStream.readByte()
             value += (digit & 0x7F) * multiplier
             multiplier *= 128
-        } while ((digit & 0x80) !== 0)
+        } while ((digit & 0x80) != 0)
         return value
     }
     _connackReason(code) {

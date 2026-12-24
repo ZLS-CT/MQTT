@@ -185,12 +185,12 @@ export class MQTTClient {
     _readLoop() {
         try {
             while (this.running && this.connected) {
-                const packetType = this.inStream.readByte() & 0xF0
-                const remaining = this._readRemainingLength()
+                let packetType = this.inStream.readByte() & 0xF0
+                let remaining = this._readRemainingLength()
 
-                if (packetType === PKT_PUBLISH) {
+                if (packetType == PKT_PUBLISH) {
                     this._handlePublish(remaining)
-                } else if (packetType === PKT_PINGRESP) {
+                } else if (packetType == PKT_PINGRESP) {
                     // keepalive acknowledged
                 } else {
                     this.inStream.skipBytes(remaining)
@@ -229,7 +229,9 @@ export class MQTTClient {
         do {
             let digit = len % 128
             len = Math.floor(len / 128)
-            if (len > 0) digit |= 0x80
+            if (len > 0) {
+                digit |= 0x80
+            }
             this.outStream.write(digit)
         } while (len > 0)
 
@@ -287,35 +289,35 @@ export class MQTTClient {
         const b1 = this.inStream.readByte() & 0xFF // remaining length, always 2
         const b2 = this.inStream.readByte() & 0xFF // session present
         const b3 = this.inStream.readByte() & 0xFF // return code
-        if ((b0 & 0xF0) !== PKT_CONNACK) {
+        if ((b0 & 0xF0) != PKT_CONNACK) {
             throw new Error(`Expected CONNACK (0x20), got: 0x${b0.toString(16)}`)
         }
-        if (b3 !== 0) {
+        if (b3 != 0) {
             throw new Error(`Broker refused: ${this._connackReason(b3)}`)
         }
     }
     _waitForSuback() {
         while (true) {
-            const b0 = this.inStream.readByte() & 0xFF
-            const packetType = b0 & 0xF0
+            let b0 = this.inStream.readByte() & 0xFF
+            let packetType = b0 & 0xF0
 
-            if (packetType === PKT_SUBACK) {
-                const remaining = this._readRemainingLength()
+            if (packetType == PKT_SUBACK) {
+                let remaining = this._readRemainingLength()
                 this.inStream.skipBytes(remaining)
                 return
-            } else if (packetType === PKT_PUBLISH) {
+            } else if (packetType == PKT_PUBLISH) {
                 // broker sent a message before SUBACK, handle it
-                const remaining = this._readRemainingLength()
+                let remaining = this._readRemainingLength()
                 this._handlePublish(remaining)
             } else {
-                const remaining = this._readRemainingLength()
+                let remaining = this._readRemainingLength()
                 this.inStream.skipBytes(remaining)
             }
         }
     }
     _waitForUnsuback() {
         const b0 = this.inStream.readByte() & 0xFF
-        if ((b0 & 0xF0) !== PKT_UNSUBACK) {
+        if ((b0 & 0xF0) != PKT_UNSUBACK) {
             throw new Error(`Expected UNSUBACK, got: 0x${b0.toString(16)}`)
         }
         const remaining = this._readRemainingLength()
@@ -342,7 +344,7 @@ export class MQTTClient {
                 payload = gzipDecompress(payload)
             }
             if (compressionType?.includes("json")) {
-                payload = JSON.parse(String(payload))
+                payload = JSON.parse(`${payload}`)
             }
             callback(payload)
         } catch (e) {
@@ -361,7 +363,7 @@ export class MQTTClient {
             digit = this.inStream.readByte()
             value += (digit & 0x7F) * multiplier
             multiplier *= 128
-        } while ((digit & 0x80) !== 0)
+        } while ((digit & 0x80) != 0)
         return value
     }
     _connackReason(code) {
