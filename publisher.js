@@ -9,6 +9,7 @@ const newDaemonJavaThread = (runnable) => {
 
 const KEEPALIVE_MS = 30_000
 const RECONNECT_MS = 5_000
+const MAX_RECONNECT_MS = 5 * 60 * 1000
 const PUBACK_TIMEOUT_MS = 10_000
 
 // MQTT packets
@@ -51,8 +52,9 @@ export class MQTTPublisher {
         this.inStream = null
         this.connected = false
         this.running = false
-        this.reconnecting = false
         this.pingOutstanding = false
+        this.reconnectDelay = RECONNECT_MS
+        this.connectionID = new AtomicInteger(0)
 
         this.nextPacketID = 1
         this.pendingAcks = {}
@@ -70,10 +72,12 @@ export class MQTTPublisher {
         if (this.running) return
         this.running = true
         this.executor = Executors.newSingleThreadExecutor(newDaemonJavaThread)
-        this._startConnectThread()
+        this.reconnectDelay = RECONNECT_MS
+        this._startConnectThread(0)
     }
     stop() {
         this.running = false
+        this.connectionID.incrementAndGet()
         this._disconnect()
         if (this.executor) {
             this.executor.shutdownNow()
@@ -87,7 +91,12 @@ export class MQTTPublisher {
             return
         }
 
+        const connectionID = this.connectionID.get()
         this.executor.execute(() => {
+            if (!this._isCurrentConnection(connectionID)) {
+                ConsoleLog(`Connection lost - publish dropped on "${topic}"`)
+                return
+            }
             try {
                 let payload = this._toBytes(data)
                 if (compressionType?.includes("gzip")) {
@@ -96,7 +105,7 @@ export class MQTTPublisher {
                 this._sendPublish(topic, payload)
             } catch (e) {
                 ConsoleLog(`Publish failed on "${topic}":`, e, e.stack)
-                this._scheduleReconnect()
+                this._scheduleReconnect(connectionID)
             }
         })
     }
@@ -126,16 +135,30 @@ export class MQTTPublisher {
 
         return ctx.getSocketFactory()
     }
-    _startConnectThread() {
-        new Thread(() => this._connect()).start()
+    _isCurrentConnection(connectionID) {
+        return this.running && this.connectionID.get() == connectionID
     }
-    _connect() {
-        if (!this.running) return
+    _startConnectThread(delay) {
+        const connectionID = this.connectionID.incrementAndGet()
+        new Thread(() => {
+            if (delay > 0) {
+                Thread.sleep(delay)
+            }
+            this._connect(connectionID)
+        }).start()
+    }
+    _connect(connectionID) {
+        if (!this._isCurrentConnection(connectionID)) return
         try {
             ConsoleLog(`Connecting to ${this.hostURL}:${this.hostPort}`)
 
             const factory = this._buildSSLSocketFactory()
-            this.socket = factory.createSocket(this.hostURL, this.hostPort)
+            const socket = factory.createSocket(this.hostURL, this.hostPort)
+            if (!this._isCurrentConnection(connectionID)) {
+                socket.close()
+                return
+            }
+            this.socket = socket
             this.socket.setSoTimeout(0)
             this.socket.setTcpNoDelay(true)
 
@@ -145,31 +168,29 @@ export class MQTTPublisher {
             this._sendConnect()
             this._waitForConnack()
 
-            this.connected = true
-            this.reconnecting = false
+            this.reconnectDelay = RECONNECT_MS
             this.pingOutstanding = false
             this.pendingAcks = {}
+            this.connected = true
             ConsoleLog("Connected.")
 
-            this._startPingThread()
-            this._readLoop()
+            this._startPingThread(connectionID)
+            this._readLoop(connectionID)
 
         } catch (e) {
+            if (!this._isCurrentConnection(connectionID)) return
             ConsoleLog("Connection failed:", e, e.stack)
-            this._scheduleReconnect()
+            this._scheduleReconnect(connectionID)
         }
     }
-    _scheduleReconnect() {
-        if (this.reconnecting) return
+    _scheduleReconnect(connectionID) {
+        if (!this.running || !this.connectionID.compareAndSet(connectionID, connectionID + 1)) return
         this.connected = false
         this._closeSocket()
-        if (!this.running) return
-        this.reconnecting = true
-        ConsoleLog(`Reconnecting in ${RECONNECT_MS / 1000}s...`)
-        new Thread(() => {
-            Thread.sleep(RECONNECT_MS)
-            this._connect()
-        }).start()
+        const delay = this.reconnectDelay
+        this.reconnectDelay = Math.min(delay * 2, MAX_RECONNECT_MS)
+        ConsoleLog(`Reconnecting in ${delay / 1000}s...`)
+        this._startConnectThread(delay)
     }
     _disconnect() {
         this.connected = false
@@ -191,9 +212,9 @@ export class MQTTPublisher {
             ConsoleLog("Socket close failed:", e, e.stack)
         }
     }
-    _readLoop() {
+    _readLoop(connectionID) {
         try {
-            while (this.running && this.connected) {
+            while (this._isCurrentConnection(connectionID)) {
                 let packetType = this.inStream.readByte() & 0xF0
                 let remaining = this._readRemainingLength()
 
@@ -202,32 +223,31 @@ export class MQTTPublisher {
                 } else if (packetType == PKT_PINGRESP) {
                     this.pingOutstanding = false
                 } else {
-                    this.inStream.skipBytes(remaining)
+                    this._skipPacket(remaining)
                 }
             }
         } catch (e) {
-            if (this.running) {
-                ConsoleLog("Read error:", e, e.stack)
-                this._scheduleReconnect()
-            }
+            if (!this._isCurrentConnection(connectionID)) return
+            ConsoleLog("Read error:", e, e.stack)
+            this._scheduleReconnect(connectionID)
         }
     }
-    _startPingThread() {
+    _startPingThread(connectionID) {
         new Thread(() => {
-            while (this.running && this.connected) {
+            while (true) {
                 Thread.sleep(KEEPALIVE_MS)
-                if (!this.connected) break
+                if (!this._isCurrentConnection(connectionID)) return
                 try {
                     if (this.pingOutstanding) {
                         throw new Error("no PINGRESP received")
                     }
-                    this._sendPingReq()
                     this.pingOutstanding = true
+                    this._sendPingReq()
                     this._checkStaleAcks()
                 } catch (e) {
                     ConsoleLog("Ping failed:", e, e.stack)
-                    this._scheduleReconnect()
-                    break
+                    this._scheduleReconnect(connectionID)
+                    return
                 }
             }
         }).start()
@@ -301,14 +321,10 @@ export class MQTTPublisher {
         })
     }
     _sendPingReq() {
-        this.outStream.write(PKT_PINGREQ)
-        this.outStream.write(0x00)
-        this.outStream.flush()
+        this._writePacket(PKT_PINGREQ, () => {})
     }
     _sendDisconnect() {
-        this.outStream.write(PKT_DISCONNECT)
-        this.outStream.write(0x00)
-        this.outStream.flush()
+        this._writePacket(PKT_DISCONNECT, () => {})
     }
     _waitForConnack() {
         const b0 = this.inStream.readByte() & 0xFF
@@ -324,8 +340,11 @@ export class MQTTPublisher {
     }
     _handlePuback(remaining) {
         const packetID = ((this.inStream.readByte() & 0xFF) << 8) | (this.inStream.readByte() & 0xFF)
-        this.inStream.skipBytes(remaining - 2)
+        this._skipPacket(remaining - 2)
         delete this.pendingAcks[packetID]
+    }
+    _skipPacket(remaining) {
+        this.inStream.readFully(JavaArray.newInstance(Byte.TYPE, remaining))
     }
     _nextPacketID() {
         this.nextPacketID = (this.nextPacketID % 0xFFFF) + 1

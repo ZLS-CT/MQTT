@@ -2,6 +2,8 @@ const JavaString = Java.type("java.lang.String")
 
 const KEEPALIVE_MS = 30_000
 const RECONNECT_MS = 5_000
+const MAX_RECONNECT_MS = 5 * 60 * 1000
+const SUBACK_REFUSED = 0x80
 
 // MQTT packets
 const PKT_CONNECT = 0x10
@@ -13,7 +15,7 @@ const PKT_PINGREQ = 0xC0
 const PKT_PINGRESP = 0xD0
 const PKT_DISCONNECT = 0xE0
 const PKT_UNSUBSCRIBE = 0xA2
-const PKT_UNSUBACK = 0xB0
+
 
 const ConsoleLog = (...strings) => console.log("§6[MQTT] §r" + strings.join(" | "))
 
@@ -45,7 +47,7 @@ export class MQTTClient {
         this.hostPort = hostPort
         this.hostUsername = hostUsername
         this.hostPassword = hostPassword
-        this.clientID = clientID ?? `ct-receiver-${System.getProperty("user.name")}`
+        this.clientID = clientID ?? `ct-receiver-${UUID.randomUUID().toString()}`
         this.certPaths = certPaths
 
         this.socket = null
@@ -55,8 +57,9 @@ export class MQTTClient {
         this.running = false
         this.topicCallbacks = {}
         this.compressionTypes = {}
-
-        this._pendingSubscriptions = []
+        this.pingOutstanding = false
+        this.reconnectDelay = RECONNECT_MS
+        this.connectionID = new AtomicInteger(0)
         subscriptions.forEach(({ topic, callback, compressionType }) => {
             this.subscribe(topic, callback, compressionType)
         })
@@ -72,10 +75,13 @@ export class MQTTClient {
     start() {
         if (this.running) return
         this.running = true
-        this._startConnectThread()
+        this.reconnectDelay = RECONNECT_MS
+        this._startConnectThread(0)
     }
     stop() {
+        if (!this.running) return
         this.running = false
+        this.connectionID.incrementAndGet()
         this._disconnect()
     }
     subscribe(topic, callback = null, compressionType = null) {
@@ -84,14 +90,15 @@ export class MQTTClient {
         if (compressionType) {
             this.compressionTypes[topic] = compressionType
         }
-        this._pendingSubscriptions.push(topic)
+        if (this.connected) {
+            this._sendSubscribe(topic)
+        }
     }
     unsubscribe(topic) {
         delete this.topicCallbacks[topic]
         delete this.compressionTypes[topic]
         if (this.connected) {
             this._sendUnsubscribe(topic)
-            this._waitForUnsuback()
             ConsoleLog(`Unsubscribed from: ${topic}`)
         }
     }
@@ -117,16 +124,30 @@ export class MQTTClient {
 
         return ctx.getSocketFactory()
     }
-    _startConnectThread() {
-        new Thread(() => this._connect()).start()
+    _isCurrentConnection(connectionID) {
+        return this.running && this.connectionID.get() == connectionID
     }
-    _connect() {
-        if (!this.running) return
+    _startConnectThread(delay) {
+        const connectionID = this.connectionID.incrementAndGet()
+        new Thread(() => {
+            if (delay > 0) {
+                Thread.sleep(delay)
+            }
+            this._connect(connectionID)
+        }).start()
+    }
+    _connect(connectionID) {
+        if (!this._isCurrentConnection(connectionID)) return
         try {
             ConsoleLog(`Connecting to ${this.hostURL}:${this.hostPort}`)
 
             const factory = this._buildSSLSocketFactory()
-            this.socket = factory.createSocket(this.hostURL, this.hostPort)
+            const socket = factory.createSocket(this.hostURL, this.hostPort)
+            if (!this._isCurrentConnection(connectionID)) {
+                socket.close()
+                return
+            }
+            this.socket = socket
             this.socket.setSoTimeout(0)
             this.socket.setTcpNoDelay(true)
 
@@ -136,31 +157,35 @@ export class MQTTClient {
             this._sendConnect()
             this._waitForConnack()
 
-            this.connected = true
-            this._pendingSubscriptions.forEach((topic) => {
+            Object.keys(this.topicCallbacks).forEach((topic) => {
                 this._sendSubscribe(topic)
-                this._waitForSuback()
-                ConsoleLog(`Subscribed to: ${topic}`)
+                if (this._waitForSuback()) {
+                    ConsoleLog(`Subscribed to: ${topic}`)
+                } else {
+                    ConsoleLog(`Broker refused the subscription to: ${topic}`)
+                }
             })
-            this._pendingSubscriptions = []
+            this.reconnectDelay = RECONNECT_MS
+            this.pingOutstanding = false
+            this.connected = true
 
-            this._startPingThread()
-            this._readLoop()
+            this._startPingThread(connectionID)
+            this._readLoop(connectionID)
 
         } catch (e) {
+            if (!this._isCurrentConnection(connectionID)) return
             ConsoleLog("Connection failed:", e, e.stack)
-            this._scheduleReconnect()
+            this._scheduleReconnect(connectionID)
         }
     }
-    _scheduleReconnect() {
+    _scheduleReconnect(connectionID) {
+        if (!this.running || !this.connectionID.compareAndSet(connectionID, connectionID + 1)) return
         this.connected = false
         this._closeSocket()
-        if (!this.running) return
-        ConsoleLog(`Reconnecting in ${RECONNECT_MS / 1000}s...`)
-        new Thread(() => {
-            Thread.sleep(RECONNECT_MS)
-            this._connect()
-        }).start()
+        const delay = this.reconnectDelay
+        this.reconnectDelay = Math.min(delay * 2, MAX_RECONNECT_MS)
+        ConsoleLog(`Reconnecting in ${delay / 1000}s...`)
+        this._startConnectThread(delay)
     }
     _disconnect() {
         this.connected = false
@@ -182,38 +207,45 @@ export class MQTTClient {
             ConsoleLog("Socket close failed:", e, e.stack)
         }
     }
-    _readLoop() {
+    _readLoop(connectionID) {
         try {
-            while (this.running && this.connected) {
+            while (this._isCurrentConnection(connectionID)) {
                 let packetType = this.inStream.readByte() & 0xF0
                 let remaining = this._readRemainingLength()
 
                 if (packetType == PKT_PUBLISH) {
                     this._handlePublish(remaining)
+                } else if (packetType == PKT_SUBACK) {
+                    if (!this._readSuback(remaining)) {
+                        ConsoleLog("Broker refused a subscription.")
+                    }
                 } else if (packetType == PKT_PINGRESP) {
-                    // keepalive acknowledged
+                    this.pingOutstanding = false
                 } else {
-                    this.inStream.skipBytes(remaining)
+                    this._skipPacket(remaining)
                 }
             }
         } catch (e) {
-            if (this.running) {
-                ConsoleLog("Read error:", e, e.stack)
-                this._scheduleReconnect()
-            }
+            if (!this._isCurrentConnection(connectionID)) return
+            ConsoleLog("Read error:", e, e.stack)
+            this._scheduleReconnect(connectionID)
         }
     }
-    _startPingThread() {
+    _startPingThread(connectionID) {
         new Thread(() => {
-            while (this.running && this.connected) {
+            while (true) {
                 Thread.sleep(KEEPALIVE_MS)
-                if (!this.connected) break
+                if (!this._isCurrentConnection(connectionID)) return
                 try {
+                    if (this.pingOutstanding) {
+                        throw new Error("no PINGRESP received")
+                    }
+                    this.pingOutstanding = true
                     this._sendPingReq()
                 } catch (e) {
                     ConsoleLog("Ping failed:", e, e.stack)
-                    this._scheduleReconnect()
-                    break
+                    this._scheduleReconnect(connectionID)
+                    return
                 }
             }
         }).start()
@@ -223,7 +255,8 @@ export class MQTTClient {
         bodyFn(buf)
         const body = buf.toByteArray()
 
-        this.outStream.write(firstByte)
+        const packet = new ByteArrayOutputStream()
+        packet.write(firstByte)
 
         let len = body.length
         do {
@@ -232,10 +265,13 @@ export class MQTTClient {
             if (len > 0) {
                 digit |= 0x80
             }
-            this.outStream.write(digit)
+            packet.write(digit)
         } while (len > 0)
 
-        this.outStream.write(body, 0, body.length)
+        packet.write(body, 0, body.length)
+
+        const bytes = packet.toByteArray()
+        this.outStream.write(bytes, 0, bytes.length)
         this.outStream.flush()
     }
     _sendConnect() {
@@ -250,8 +286,8 @@ export class MQTTClient {
             buf.write(0x54)
             // Protocol level 3.1.1
             buf.write(0x04)
-            // Connect flags: reused session + username + password
-            buf.write(0xC0)
+            // Connect flags: clean session + username + password
+            buf.write(0xC2)
             // Keepalive
             buf.write((keepaliveSec >> 8) & 0xFF)
             buf.write(keepaliveSec & 0xFF)
@@ -275,14 +311,10 @@ export class MQTTClient {
         })
     }
     _sendPingReq() {
-        this.outStream.write(PKT_PINGREQ)
-        this.outStream.write(0x00)
-        this.outStream.flush()
+        this._writePacket(PKT_PINGREQ, () => {})
     }
     _sendDisconnect() {
-        this.outStream.write(PKT_DISCONNECT)
-        this.outStream.write(0x00)
-        this.outStream.flush()
+        this._writePacket(PKT_DISCONNECT, () => {})
     }
     _waitForConnack() {
         const b0 = this.inStream.readByte() & 0xFF
@@ -303,25 +335,24 @@ export class MQTTClient {
 
             if (packetType == PKT_SUBACK) {
                 let remaining = this._readRemainingLength()
-                this.inStream.skipBytes(remaining)
-                return
+                return this._readSuback(remaining)
             } else if (packetType == PKT_PUBLISH) {
                 // broker sent a message before SUBACK, handle it
                 let remaining = this._readRemainingLength()
                 this._handlePublish(remaining)
             } else {
                 let remaining = this._readRemainingLength()
-                this.inStream.skipBytes(remaining)
+                this._skipPacket(remaining)
             }
         }
     }
-    _waitForUnsuback() {
-        const b0 = this.inStream.readByte() & 0xFF
-        if ((b0 & 0xF0) != PKT_UNSUBACK) {
-            throw new Error(`Expected UNSUBACK, got: 0x${b0.toString(16)}`)
-        }
-        const remaining = this._readRemainingLength()
-        this.inStream.skipBytes(remaining)
+    _readSuback(remaining) {
+        const packetBytes = JavaArray.newInstance(Byte.TYPE, remaining)
+        this.inStream.readFully(packetBytes)
+        return (packetBytes[remaining - 1] & 0xFF) != SUBACK_REFUSED
+    }
+    _skipPacket(remaining) {
+        this.inStream.readFully(JavaArray.newInstance(Byte.TYPE, remaining))
     }
     _handlePublish(remaining) {
         const topicLen = ((this.inStream.readByte() & 0xFF) << 8) | (this.inStream.readByte() & 0xFF)
